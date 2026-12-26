@@ -30,22 +30,45 @@ jobs:
         run: python scripts/merge.py
 
       - name: Setup Core Binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           # 1. 下载并配置 Mihomo
-          M_URL=$(curl -s https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | grep "browser_download_url.*linux-amd64-v" | cut -d '"' -f 4 | head -n 1)
-          curl -L -o mihomo.gz "$M_URL"
-          gunzip mihomo.gz && chmod +x mihomo
-          
+          M_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} \
+            "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
+          M_URL=$(printf '%s\n' "$M_JSON" \
+            | grep -oE 'https://[^"]+/mihomo-linux-amd64-v[0-9]+[^"]*\.gz' \
+            | head -n 1 || true)
+          if [[ -z "$M_URL" ]]; then
+            M_URL=$(printf '%s\n' "$M_JSON" \
+              | grep -oE 'https://[^"]+/mihomo-linux-amd64[^"]*\.gz' \
+              | head -n 1 || true)
+          fi
+          test -n "$M_URL"
+          curl -fsSL -o mihomo.gz "$M_URL"
+          gunzip -f mihomo.gz && chmod +x mihomo
+
           # 2. 下载并配置 Sing-box
-          S_URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep "browser_download_url.*linux-amd64.tar.gz" | cut -d '"' -f 4 | head -n 1)
-          curl -L -o sing-box.tar.gz "$S_URL"
+          S_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} \
+            "https://api.github.com/repos/SagerNet/sing-box/releases/latest")
+          S_URL=$(printf '%s\n' "$S_JSON" \
+            | grep -oE 'https://[^"]+/sing-box-[^"]+-linux-amd64\.tar\.gz' \
+            | head -n 1 || true)
+          test -n "$S_URL"
+          curl -fsSL -o sing-box.tar.gz "$S_URL"
           tar -xzf sing-box.tar.gz
           mv sing-box-*/sing-box ./
           chmod +x sing-box
 
       - name: Prepare Deployment Directory
         run: |
-          # 按照要求建立隔离目录
           mkdir -p deploy/mihomo/raw
           mkdir -p deploy/mihomo/rule-set
           mkdir -p deploy/sing-box/raw
@@ -53,6 +76,8 @@ jobs:
 
       - name: Compile and Copy
         run: |
+          set -euo pipefail
+
           # 1. 编译并复制 Mihomo 规则
           if [ -d "source/mihomo" ]; then
             for file in source/mihomo/*.list; do
@@ -80,19 +105,56 @@ jobs:
 
       - name: Deploy to Release Branch (Native Git)
         run: |
+          set -euo pipefail
           cd deploy
-          
-          # 在 deploy 目录初始化一个全新的 git 仓库
+
           git init
           git checkout -b release
-          
-          # 配置机器人身份
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          
-          # 提交所有生成的文件
+
           git add .
           git commit -m "Auto-build dual-core rules at ${{ steps.get_date.outputs.today }}"
-          
-          # 强制推送到远程仓库的 release 分支（完全覆盖历史记录，防止仓库体积暴增）
+
           git push -f https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git release
+
+      - name: Sync to Cloudflare R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 校验编译产物非空，避免误删/覆盖线上好文件
+          FILE_COUNT=$(find deploy -type f ! -path 'deploy/.git/*' | wc -l)
+          if [ "$FILE_COUNT" -eq 0 ]; then
+            echo "Error: deploy/ has no generated files, skip R2 sync."
+            exit 1
+          fi
+
+          # 安装 rclone（如 runner 已缓存可跳过）
+          if ! command -v rclone >/dev/null 2>&1; then
+            curl -fsSL https://rclone.org/install.sh | sudo bash
+          fi
+
+          cat <<EOF > /tmp/rclone.conf
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${R2_ACCESS_KEY_ID}
+          secret_access_key = ${R2_SECRET_ACCESS_KEY}
+          endpoint = https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+          acl = private
+          EOF
+
+          # 排除 .git 目录，同步到 R2（按需把 rules/ 改成根目录或自定义前缀）
+          rclone sync deploy "r2:${R2_BUCKET}/rules" \
+            --config /tmp/rclone.conf \
+            --exclude ".git/**" \
+            --transfers 4 \
+            --checkers 8 \
+            --fast-list
